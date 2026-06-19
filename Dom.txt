@@ -1,0 +1,817 @@
+"""
+Cross-Site HTML Manipulator - Full Python Implementation
+Educational purposes only. Use responsibly.
+"""
+
+import asyncio
+import json
+import os
+import re
+import sqlite3
+import threading
+import time
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Dict, List, Optional, Any
+from urllib.parse import urlparse, urljoin
+from http.cookies import SimpleCookie
+
+from flask import Flask, request, jsonify, render_template_string, send_file
+from flask_cors import CORS
+import requests
+from bs4 import BeautifulSoup
+from selenium import webdriver
+from selenium.webdriver.chrome.options import Options
+from selenium.webdriver.common.by import By
+from selenium.webdriver.support.ui import WebDriverWait
+from selenium.webdriver.support import expected_conditions as EC
+import aiohttp
+import asyncio
+from playwright.async_api import async_playwright
+import yaml
+import hashlib
+import base64
+
+# -------------------- Configuration --------------------
+CONFIG = {
+    "proxy": {
+        "enabled": True,
+        "cors_anywhere": "https://cors-anywhere.herokuapp.com/",
+        "custom_proxy": None
+    },
+    "storage": {
+        "type": "sqlite",
+        "database": "dom_changes.db",
+        "export_dir": "./exports/"
+    },
+    "selenium": {
+        "headless": False,
+        "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
+    },
+    "playwright": {
+        "headless": True,
+        "viewport": {"width": 1920, "height": 1080}
+    },
+    "filters": {
+        "allowed_domains": [],
+        "blocked_domains": [],
+        "allowed_elements": ["*"],
+        "blocked_attributes": ["onload", "onerror", "onclick", "onmouseover"]
+    },
+    "limits": {
+        "max_requests_per_minute": 60,
+        "max_dom_size_mb": 50
+    }
+}
+
+# -------------------- Database Manager --------------------
+class DatabaseManager:
+    def __init__(self, db_path: str):
+        self.db_path = db_path
+        self.init_db()
+    
+    def init_db(self):
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS dom_snapshots (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    url TEXT NOT NULL,
+                    original_dom TEXT,
+                    modified_dom TEXT,
+                    changes TEXT,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    user_id TEXT,
+                    session_id TEXT
+                )
+            """)
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS dom_changes (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    snapshot_id INTEGER,
+                    selector TEXT,
+                    action TEXT,
+                    old_value TEXT,
+                    new_value TEXT,
+                    timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    FOREIGN KEY (snapshot_id) REFERENCES dom_snapshots (id)
+                )
+            """)
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS users (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    username TEXT UNIQUE,
+                    api_key TEXT,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                )
+            """)
+            conn.commit()
+
+    def save_snapshot(self, url: str, original: str, modified: str, changes: List[Dict]):
+        with sqlite3.connect(self.db_path) as conn:
+            cursor = conn.execute(
+                "INSERT INTO dom_snapshots (url, original_dom, modified_dom, changes) VALUES (?, ?, ?, ?)",
+                (url, original, modified, json.dumps(changes))
+            )
+            snapshot_id = cursor.lastrowid
+            for change in changes:
+                conn.execute(
+                    "INSERT INTO dom_changes (snapshot_id, selector, action, old_value, new_value) VALUES (?, ?, ?, ?, ?)",
+                    (snapshot_id, change['selector'], change['action'], change['old'], change['new'])
+                )
+            conn.commit()
+            return snapshot_id
+
+    def get_snapshots(self, url: str = None, limit: int = 100):
+        with sqlite3.connect(self.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            query = "SELECT * FROM dom_snapshots"
+            params = []
+            if url:
+                query += " WHERE url = ?"
+                params.append(url)
+            query += " ORDER BY created_at DESC LIMIT ?"
+            params.append(limit)
+            return [dict(row) for row in conn.execute(query, params).fetchall()]
+
+# -------------------- DOM Manipulator Engine --------------------
+class DOMManipulator:
+    def __init__(self, config: Dict = None):
+        self.config = config or CONFIG
+        self.db = DatabaseManager(self.config['storage']['database'])
+        self.session_id = hashlib.md5(str(time.time()).encode()).hexdigest()[:8]
+        self.cache = {}
+        
+    def fetch_page(self, url: str, use_selenium: bool = False) -> str:
+        """Fetch page content with multiple methods"""
+        if not url.startswith(('http://', 'https://')):
+            url = 'https://' + url
+            
+        # Check cache
+        cache_key = hashlib.md5(url.encode()).hexdigest()
+        if cache_key in self.cache and time.time() - self.cache[cache_key]['timestamp'] < 300:
+            return self.cache[cache_key]['html']
+        
+        # Method 1: Direct request with CORS proxy
+        try:
+            if self.config['proxy']['enabled']:
+                proxy_url = self.config['proxy']['cors_anywhere'] + url
+                response = requests.get(proxy_url, headers={
+                    'User-Agent': self.config['selenium']['user_agent'],
+                    'Origin': 'https://localhost'
+                }, timeout=15)
+                if response.status_code == 200:
+                    self.cache[cache_key] = {'html': response.text, 'timestamp': time.time()}
+                    return response.text
+        except Exception as e:
+            print(f"[CORS proxy failed: {e}]")
+        
+        # Method 2: Playwright (most reliable)
+        try:
+            html = asyncio.run(self._fetch_with_playwright(url))
+            self.cache[cache_key] = {'html': html, 'timestamp': time.time()}
+            return html
+        except Exception as e:
+            print(f"[Playwright failed: {e}]")
+        
+        # Method 3: Selenium
+        if use_selenium:
+            try:
+                html = self._fetch_with_selenium(url)
+                self.cache[cache_key] = {'html': html, 'timestamp': time.time()}
+                return html
+            except Exception as e:
+                print(f"[Selenium failed: {e}]")
+        
+        raise Exception("All fetch methods failed")
+
+    async def _fetch_with_playwright(self, url: str) -> str:
+        async with async_playwright() as p:
+            browser = await p.chromium.launch(headless=self.config['playwright']['headless'])
+            context = await browser.new_context(
+                viewport=self.config['playwright']['viewport'],
+                user_agent=self.config['selenium']['user_agent']
+            )
+            page = await context.new_page()
+            try:
+                await page.goto(url, wait_until='networkidle', timeout=30000)
+                html = await page.content()
+                return html
+            finally:
+                await browser.close()
+
+    def _fetch_with_selenium(self, url: str) -> str:
+        options = Options()
+        if self.config['selenium']['headless']:
+            options.add_argument('--headless')
+        options.add_argument('--no-sandbox')
+        options.add_argument('--disable-dev-shm-usage')
+        options.add_argument(f'user-agent={self.config["selenium"]["user_agent"]}')
+        
+        driver = webdriver.Chrome(options=options)
+        try:
+            driver.get(url)
+            WebDriverWait(driver, 10).until(
+                EC.presence_of_element_located((By.TAG_NAME, "body"))
+            )
+            return driver.page_source
+        finally:
+            driver.quit()
+
+    def manipulate_dom(self, html: str, operations: List[Dict]) -> Dict:
+        """Apply DOM manipulation operations"""
+        soup = BeautifulSoup(html, 'html.parser')
+        changes = []
+        modified_html = str(soup)
+        
+        for op in operations:
+            op_type = op.get('type')
+            selector = op.get('selector', 'body')
+            
+            if op_type == 'change_text':
+                elements = soup.select(selector)
+                new_text = op.get('new_text', '')
+                for el in elements:
+                    if el.string:
+                        changes.append({
+                            'selector': selector,
+                            'action': 'change_text',
+                            'old': el.string,
+                            'new': new_text
+                        })
+                        el.string = new_text
+                        
+            elif op_type == 'change_html':
+                elements = soup.select(selector)
+                new_html = op.get('new_html', '')
+                for el in elements:
+                    changes.append({
+                        'selector': selector,
+                        'action': 'change_html',
+                        'old': str(el),
+                        'new': new_html
+                    })
+                    el.clear()
+                    el.append(BeautifulSoup(new_html, 'html.parser'))
+                    
+            elif op_type == 'change_attribute':
+                elements = soup.select(selector)
+                attr_name = op.get('attribute')
+                new_value = op.get('new_value', '')
+                for el in elements:
+                    old_value = el.get(attr_name)
+                    if old_value is not None:
+                        changes.append({
+                            'selector': selector,
+                            'action': 'change_attribute',
+                            'old': f"{attr_name}:{old_value}",
+                            'new': f"{attr_name}:{new_value}"
+                        })
+                        el[attr_name] = new_value
+                        
+            elif op_type == 'remove_element':
+                elements = soup.select(selector)
+                for el in elements:
+                    changes.append({
+                        'selector': selector,
+                        'action': 'remove_element',
+                        'old': str(el),
+                        'new': ''
+                    })
+                    el.decompose()
+                    
+            elif op_type == 'add_element':
+                target = soup.select_one(selector)
+                if target:
+                    new_element = BeautifulSoup(op.get('html', ''), 'html.parser')
+                    position = op.get('position', 'append')
+                    if position == 'append':
+                        target.append(new_element)
+                    elif position == 'prepend':
+                        target.insert(0, new_element)
+                    elif position == 'after':
+                        target.insert_after(new_element)
+                    elif position == 'before':
+                        target.insert_before(new_element)
+                    changes.append({
+                        'selector': selector,
+                        'action': 'add_element',
+                        'old': '',
+                        'new': str(new_element)
+                    })
+                    
+            elif op_type == 'replace_element':
+                target = soup.select_one(selector)
+                if target:
+                    new_element = BeautifulSoup(op.get('html', ''), 'html.parser')
+                    old_str = str(target)
+                    target.replace_with(new_element)
+                    changes.append({
+                        'selector': selector,
+                        'action': 'replace_element',
+                        'old': old_str,
+                        'new': str(new_element)
+                    })
+                    
+            elif op_type == 'style_change':
+                elements = soup.select(selector)
+                for el in elements:
+                    style = el.get('style', '')
+                    old_style = style
+                    new_style = op.get('style', '')
+                    el['style'] = f"{style}; {new_style}" if style else new_style
+                    changes.append({
+                        'selector': selector,
+                        'action': 'style_change',
+                        'old': old_style,
+                        'new': el['style']
+                    })
+                    
+            elif op_type == 'batch_html':
+                # Apply multiple HTML replacements at once
+                replacements = op.get('replacements', [])
+                for r in replacements:
+                    el_selector = r.get('selector')
+                    new_content = r.get('new_html', '')
+                    elements = soup.select(el_selector)
+                    for el in elements:
+                        old_content = str(el)
+                        el.clear()
+                        el.append(BeautifulSoup(new_content, 'html.parser'))
+                        changes.append({
+                            'selector': el_selector,
+                            'action': 'batch_html',
+                            'old': old_content,
+                            'new': new_content
+                        })
+
+        return {
+            'modified_html': str(soup),
+            'changes': changes,
+            'original_size': len(html),
+            'new_size': len(str(soup))
+        }
+
+    def extract_all_elements(self, html: str) -> Dict:
+        """Extract all elements with their selectors and attributes"""
+        soup = BeautifulSoup(html, 'html.parser')
+        elements = {}
+        
+        for idx, el in enumerate(soup.find_all(True)):
+            selector = self._generate_selector(el)
+            elements[selector] = {
+                'tag': el.name,
+                'text': el.get_text(strip=True)[:100] if el.get_text(strip=True) else '',
+                'attributes': dict(el.attrs),
+                'children': len(el.find_all()),
+                'has_children': bool(el.find_all())
+            }
+            
+        return {
+            'total_elements': len(elements),
+            'elements': elements
+        }
+
+    def _generate_selector(self, element) -> str:
+        """Generate unique CSS selector for element"""
+        if element.get('id'):
+            return f"#{element['id']}"
+        
+        selector = element.name
+        classes = element.get('class', [])
+        if classes:
+            selector += '.' + '.'.join(classes)
+            
+        # Add nth-of-type for uniqueness
+        siblings = list(element.parent.children) if element.parent else []
+        same_type = [el for el in siblings if el.name == element.name]
+        if len(same_type) > 1:
+            index = same_type.index(element) + 1
+            selector += f":nth-of-type({index})"
+            
+        return selector
+
+    def export_modified_page(self, html: str, filename: str = None) -> str:
+        """Export modified HTML to file"""
+        if not filename:
+            filename = f"modified_{datetime.now().strftime('%Y%m%d_%H%M%S')}.html"
+        
+        os.makedirs(self.config['storage']['export_dir'], exist_ok=True)
+        filepath = os.path.join(self.config['storage']['export_dir'], filename)
+        
+        with open(filepath, 'w', encoding='utf-8') as f:
+            f.write(html)
+            
+        return filepath
+
+# -------------------- API Server --------------------
+class DOMEditorAPI:
+    def __init__(self, manipulator: DOMManipulator):
+        self.manipulator = manipulator
+        self.app = Flask(__name__)
+        CORS(self.app)
+        self.setup_routes()
+        self.rate_limits = {}
+        
+    def setup_routes(self):
+        @self.app.route('/')
+        def index():
+            return render_template_string("""
+                <!DOCTYPE html>
+                <html>
+                <head><title>DOM Editor API</title></head>
+                <body>
+                    <h1>🛠️ Cross-Site DOM Editor API</h1>
+                    <p>Use POST /edit with JSON payload to manipulate any site's DOM.</p>
+                    <pre>
+                    {
+                        "url": "https://example.com",
+                        "operations": [
+                            {"type": "change_text", "selector": "h1", "new_text": "Hello World"},
+                            {"type": "change_attribute", "selector": "img", "attribute": "src", "new_value": "https://new-image.com"}
+                        ]
+                    }
+                    </pre>
+                </body>
+                </html>
+            """)
+            
+        @self.app.route('/edit', methods=['POST'])
+        def edit_dom():
+            data = request.json
+            url = data.get('url')
+            operations = data.get('operations', [])
+            export = data.get('export', False)
+            
+            if not url:
+                return jsonify({'error': 'URL required'}), 400
+                
+            # Rate limiting
+            client_ip = request.remote_addr
+            if client_ip in self.rate_limits:
+                count, timestamp = self.rate_limits[client_ip]
+                if time.time() - timestamp < 60 and count >= CONFIG['limits']['max_requests_per_minute']:
+                    return jsonify({'error': 'Rate limit exceeded'}), 429
+                elif time.time() - timestamp >= 60:
+                    self.rate_limits[client_ip] = (1, time.time())
+                else:
+                    self.rate_limits[client_ip] = (count + 1, timestamp)
+            else:
+                self.rate_limits[client_ip] = (1, time.time())
+                
+            try:
+                # Fetch page
+                html = self.manipulator.fetch_page(url)
+                
+                # Manipulate
+                result = self.manipulator.manipulate_dom(html, operations)
+                
+                # Save snapshot
+                snapshot_id = self.manipulator.db.save_snapshot(
+                    url, html, result['modified_html'], result['changes']
+                )
+                
+                response = {
+                    'success': True,
+                    'snapshot_id': snapshot_id,
+                    'changes': result['changes'],
+                    'total_changes': len(result['changes']),
+                    'original_size': result['original_size'],
+                    'new_size': result['new_size'],
+                    'modified_html': result['modified_html'][:5000] + '...' if len(result['modified_html']) > 5000 else result['modified_html']
+                }
+                
+                if export:
+                    filepath = self.manipulator.export_modified_page(result['modified_html'])
+                    response['export_path'] = filepath
+                    
+                return jsonify(response)
+                
+            except Exception as e:
+                return jsonify({'error': str(e)}), 500
+                
+        @self.app.route('/snapshots', methods=['GET'])
+        def get_snapshots():
+            url = request.args.get('url')
+            limit = int(request.args.get('limit', 100))
+            snapshots = self.manipulator.db.get_snapshots(url, limit)
+            return jsonify({'snapshots': snapshots})
+            
+        @self.app.route('/extract/<path:url>', methods=['GET'])
+        def extract_elements(url):
+            try:
+                html = self.manipulator.fetch_page(url)
+                elements = self.manipulator.extract_all_elements(html)
+                return jsonify(elements)
+            except Exception as e:
+                return jsonify({'error': str(e)}), 500
+                
+        @self.app.route('/batch', methods=['POST'])
+        def batch_operations():
+            data = request.json
+            urls = data.get('urls', [])
+            operations = data.get('operations', [])
+            results = []
+            
+            for url in urls:
+                try:
+                    html = self.manipulator.fetch_page(url)
+                    result = self.manipulator.manipulate_dom(html, operations)
+                    results.append({
+                        'url': url,
+                        'success': True,
+                        'changes': len(result['changes'])
+                    })
+                except Exception as e:
+                    results.append({
+                        'url': url,
+                        'success': False,
+                        'error': str(e)
+                    })
+                    
+            return jsonify({
+                'batch_results': results,
+                'total_processed': len(urls),
+                'successful': len([r for r in results if r['success']])
+            })
+            
+        @self.app.route('/inject_script', methods=['POST'])
+        def inject_script():
+            data = request.json
+            url = data.get('url')
+            script = data.get('script')
+            
+            if not url or not script:
+                return jsonify({'error': 'URL and script required'}), 400
+                
+            try:
+                html = self.manipulator.fetch_page(url)
+                soup = BeautifulSoup(html, 'html.parser')
+                
+                # Inject script
+                script_tag = soup.new_tag('script')
+                script_tag.string = script
+                soup.body.append(script_tag)
+                
+                modified_html = str(soup)
+                result = {
+                    'success': True,
+                    'injected': True,
+                    'modified_html': modified_html[:1000] + '...'
+                }
+                
+                return jsonify(result)
+            except Exception as e:
+                return jsonify({'error': str(e)}), 500
+
+    def run(self, host: str = '0.0.0.0', port: int = 5000):
+        self.app.run(host=host, port=port, debug=False)
+
+# -------------------- CLI Interface --------------------
+class DOMEditorCLI:
+    def __init__(self):
+        self.manipulator = DOMManipulator()
+        
+    def interactive_mode(self):
+        print("=" * 50)
+        print("🛠️ Cross-Site DOM Editor - Interactive Mode")
+        print("=" * 50)
+        
+        while True:
+            print("\n[1] Fetch and extract elements")
+            print("[2] Manipulate DOM")
+            print("[3] Batch manipulate multiple sites")
+            print("[4] View snapshots")
+            print("[5] Export modified page")
+            print("[6] Start API server")
+            print("[7] Exit")
+            
+            choice = input("\nSelect option: ")
+            
+            if choice == '1':
+                url = input("Enter URL: ")
+                try:
+                    html = self.manipulator.fetch_page(url)
+                    elements = self.manipulator.extract_all_elements(html)
+                    print(f"\n✅ Found {elements['total_elements']} elements")
+                    for selector, info in list(elements['elements'].items())[:20]:
+                        print(f"  {selector} ({info['tag']})")
+                except Exception as e:
+                    print(f"❌ Error: {e}")
+                    
+            elif choice == '2':
+                url = input("Enter URL: ")
+                print("Enter operations (one per line, empty line to finish):")
+                print("Format: type|selector|value")
+                print("Examples:")
+                print("  change_text|h1|Hello")
+                print("  change_attribute|img|src=https://new-image.com")
+                print("  remove_element|.ad-banner")
+                print("  add_element|body|<div>New</div>")
+                print("  style_change|.container|background: red;")
+                
+                operations = []
+                while True:
+                    line = input("> ")
+                    if not line:
+                        break
+                    parts = line.split('|')
+                    if len(parts) >= 2:
+                        op = {'type': parts[0], 'selector': parts[1]}
+                        if len(parts) >= 3:
+                            if parts[0] == 'change_attribute':
+                                attr_parts = parts[2].split('=', 1)
+                                op['attribute'] = attr_parts[0]
+                                op['new_value'] = attr_parts[1] if len(attr_parts) > 1 else ''
+                            elif parts[0] in ['change_text', 'change_html']:
+                                op['new_text' if parts[0] == 'change_text' else 'new_html'] = parts[2]
+                            elif parts[0] == 'add_element':
+                                op['html'] = parts[2]
+                            elif parts[0] == 'style_change':
+                                op['style'] = parts[2]
+                            elif parts[0] == 'replace_element':
+                                op['html'] = parts[2]
+                        operations.append(op)
+                        
+                if operations:
+                    try:
+                        html = self.manipulator.fetch_page(url)
+                        result = self.manipulator.manipulate_dom(html, operations)
+                        print(f"\n✅ Applied {len(result['changes'])} changes")
+                        print(f"📦 Size: {result['original_size']} → {result['new_size']} bytes")
+                        snapshot_id = self.manipulator.db.save_snapshot(
+                            url, html, result['modified_html'], result['changes']
+                        )
+                        print(f"💾 Snapshot ID: {snapshot_id}")
+                    except Exception as e:
+                        print(f"❌ Error: {e}")
+                        
+            elif choice == '3':
+                urls_input = input("Enter URLs (comma-separated): ")
+                urls = [u.strip() for u in urls_input.split(',') if u.strip()]
+                print("Enter operations (same format as option 2):")
+                operations = []
+                while True:
+                    line = input("> ")
+                    if not line:
+                        break
+                    parts = line.split('|')
+                    if len(parts) >= 2:
+                        op = {'type': parts[0], 'selector': parts[1]}
+                        if len(parts) >= 3:
+                            if parts[0] == 'change_attribute':
+                                attr_parts = parts[2].split('=', 1)
+                                op['attribute'] = attr_parts[0]
+                                op['new_value'] = attr_parts[1] if len(attr_parts) > 1 else ''
+                            elif parts[0] in ['change_text', 'change_html']:
+                                op['new_text' if parts[0] == 'change_text' else 'new_html'] = parts[2]
+                            elif parts[0] == 'add_element':
+                                op['html'] = parts[2]
+                        operations.append(op)
+                        
+                results = []
+                for url in urls:
+                    try:
+                        html = self.manipulator.fetch_page(url)
+                        result = self.manipulator.manipulate_dom(html, operations)
+                        results.append({'url': url, 'success': True, 'changes': len(result['changes'])})
+                    except Exception as e:
+                        results.append({'url': url, 'success': False, 'error': str(e)})
+                print(f"\n✅ Processed {len(urls)} sites")
+                print(f"Successful: {len([r for r in results if r['success']])}")
+                
+            elif choice == '4':
+                url_filter = input("Filter by URL (optional): ")
+                snapshots = self.manipulator.db.get_snapshots(url_filter or None)
+                print(f"\n📊 Found {len(snapshots)} snapshots")
+                for s in snapshots[:10]:
+                    print(f"  #{s['id']} - {s['url']} - {s['created_at']} ({len(json.loads(s['changes']))} changes)")
+                    
+            elif choice == '5':
+                snapshot_id = input("Enter snapshot ID: ")
+                with sqlite3.connect(CONFIG['storage']['database']) as conn:
+                    row = conn.execute(
+                        "SELECT modified_dom, url FROM dom_snapshots WHERE id = ?", (snapshot_id,)
+                    ).fetchone()
+                if row:
+                    filename = f"export_{snapshot_id}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.html"
+                    filepath = self.manipulator.export_modified_page(row[0], filename)
+                    print(f"✅ Exported to: {filepath}")
+                else:
+                    print("❌ Snapshot not found")
+                    
+            elif choice == '6':
+                host = input("Host (default 0.0.0.0): ") or '0.0.0.0'
+                port = int(input("Port (default 5000): ") or 5000)
+                print(f"🚀 Starting API server on {host}:{port}")
+                api = DOMEditorAPI(self.manipulator)
+                api.run(host, port)
+                
+            elif choice == '7':
+                print("👋 Goodbye!")
+                break
+
+# -------------------- Advanced Features --------------------
+class DOMAutomation:
+    """Advanced automation features for DOM manipulation"""
+    
+    def __init__(self, manipulator: DOMManipulator):
+        self.manipulator = manipulator
+        self.rules_file = "rules.yaml"
+        
+    def load_rules(self):
+        """Load manipulation rules from YAML"""
+        if os.path.exists(self.rules_file):
+            with open(self.rules_file, 'r') as f:
+                return yaml.safe_load(f)
+        return {}
+    
+    def save_rules(self, rules: Dict):
+        with open(self.rules_file, 'w') as f:
+            yaml.dump(rules, f)
+            
+    async def watch_and_modify(self, url: str, rules: List[Dict], interval: int = 30):
+        """Continuously monitor and modify DOM"""
+        while True:
+            try:
+                html = self.manipulator.fetch_page(url)
+                result = self.manipulator.manipulate_dom(html, rules)
+                if result['changes']:
+                    print(f"[{datetime.now()}] Applied {len(result['changes'])} changes")
+                    self.manipulator.db.save_snapshot(
+                        url, html, result['modified_html'], result['changes']
+                    )
+                await asyncio.sleep(interval)
+            except Exception as e:
+                print(f"Error: {e}")
+                await asyncio.sleep(interval)
+
+    def create_rule_from_diff(self, old_html: str, new_html: str) -> List[Dict]:
+        """Generate manipulation rules from HTML diff"""
+        old_soup = BeautifulSoup(old_html, 'html.parser')
+        new_soup = BeautifulSoup(new_html, 'html.parser')
+        rules = []
+        
+        # Find different text content
+        old_texts = {self.manipulator._generate_selector(el): el.get_text() 
+                     for el in old_soup.find_all(text=True)}
+        new_texts = {self.manipulator._generate_selector(el): el.get_text() 
+                     for el in new_soup.find_all(text=True)}
+        
+        for selector, new_text in new_texts.items():
+            if selector in old_texts and old_texts[selector] != new_text:
+                rules.append({
+                    'type': 'change_text',
+                    'selector': selector,
+                    'new_text': new_text
+                })
+                
+        return rules
+
+# -------------------- Main Entry Point --------------------
+def main():
+    import sys
+    
+    if len(sys.argv) > 1:
+        if sys.argv[1] == 'server':
+            api = DOMEditorAPI(DOMManipulator())
+            port = int(sys.argv[2]) if len(sys.argv) > 2 else 5000
+            api.run(port=port)
+        elif sys.argv[1] == 'batch':
+            # Batch mode with JSON file
+            import json
+            with open(sys.argv[2], 'r') as f:
+                config = json.load(f)
+            manipulator = DOMManipulator()
+            results = []
+            for site in config.get('sites', []):
+                html = manipulator.fetch_page(site['url'])
+                result = manipulator.manipulate_dom(html, site.get('operations', []))
+                manipulator.db.save_snapshot(
+                    site['url'], html, result['modified_html'], result['changes']
+                )
+                results.append({'url': site['url'], 'changes': len(result['changes'])})
+            print(json.dumps(results, indent=2))
+        else:
+            print("Usage: python dom_editor.py [server|batch]")
+    else:
+        cli = DOMEditorCLI()
+        cli.interactive_mode()
+
+if __name__ == '__main__':
+    main()
+
+
+
+pip install flask flask-cors requests beautifulsoup4 selenium playwright aiohttp pyyaml
+playwright install chromium
+
+
+
+# CLI Interactive Mode
+python dom_editor.py
+
+# API Server Mode
+python dom_editor.py server 5000
+
+# Batch Mode with JSON config
+python dom_editor.py batch config.json
